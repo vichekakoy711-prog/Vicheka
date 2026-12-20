@@ -1,5 +1,4 @@
-
-name: KOY WINDOWS ULTRA V10
+name: Windows RDP Performance Upgrade
 
 on:
   workflow_dispatch:
@@ -8,103 +7,171 @@ permissions:
   contents: read
 
 jobs:
-  ultra:
+  windows-rdp:
+    # GitHub-hosted hardware is fixed by GitHub. This workflow detects and
+    # optimizes the available resources; it cannot add CPU cores, RAM, or a GPU.
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 350
 
     steps:
-      - name: System Information
+      - name: Detect Hardware and Apply Safe Performance Settings
         shell: pwsh
         run: |
-          Write-Host "===== KOY ULTRA V10 ====="
+          $ErrorActionPreference = "Continue"
 
-          Get-ComputerInfo |
-            Select-Object WindowsProductName, WindowsVersion,
-              OsArchitecture
+          Write-Host "========== HARDWARE DETECTION =========="
 
-      - name: CPU Performance
-        shell: pwsh
-        run: |
-          $cpu = Get-CimInstance Win32_Processor
-          $cpu | Format-List Name, NumberOfCores,
-            NumberOfLogicalProcessors, MaxClockSpeed
-
-          Get-Counter '\Processor(_Total)\% Processor Time'
-
-      - name: RAM Performance
-        shell: pwsh
-        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $computer = Get-CimInstance Win32_ComputerSystem
           $os = Get-CimInstance Win32_OperatingSystem
+          $gpus = Get-CimInstance Win32_VideoController
 
-          Write-Host "Total RAM GB:" (
-            [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
-          )
+          $ramGB = [math]::Round($computer.TotalPhysicalMemory / 1GB, 2)
+          $freeRamGB = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
 
-          Write-Host "Free RAM GB:" (
-            [math]::Round($os.FreePhysicalMemory / 1MB, 2)
-          )
+          Write-Host "CPU              : $($cpu.Name)"
+          Write-Host "CPU cores        : $($cpu.NumberOfCores)"
+          Write-Host "Logical processors: $($cpu.NumberOfLogicalProcessors)"
+          Write-Host "Current max MHz  : $($cpu.MaxClockSpeed)"
+          Write-Host "Installed RAM    : $ramGB GB"
+          Write-Host "Free RAM approx. : $freeRamGB GB"
+          Write-Host "Windows          : $($os.Caption) $($os.Version)"
+          Write-Host "GPU(s):"
+          foreach ($gpu in $gpus) {
+            Write-Host " - $($gpu.Name)"
+            Write-Host "   Driver: $($gpu.DriverVersion)"
+            Write-Host "   Status: $($gpu.Status)"
+          }
 
-      - name: Disk Performance
-        shell: pwsh
-        run: |
-          Get-PhysicalDisk -ErrorAction SilentlyContinue |
-            Select-Object FriendlyName, MediaType,
-              HealthStatus, Size
+          Write-Host "========================================"
 
-          Get-PSDrive -PSProvider FileSystem |
-            Select-Object Name,
-              @{N="FreeGB";E={
-                [math]::Round($_.Free / 1GB, 2)
-              }}
+          # Select the High Performance power plan if it is available.
+          $plans = powercfg /list
+          $highPerf = ($plans | Select-String -Pattern 'High performance|Ultimate Performance' |
+            Select-Object -First 1).ToString()
 
-      - name: GPU Performance
-        shell: pwsh
-        run: |
-          Get-CimInstance Win32_VideoController |
-            Select-Object Name, DriverVersion,
-              VideoProcessor
-
-          if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-            nvidia-smi
+          if ($highPerf -match '([a-fA-F0-9-]{36})') {
+            powercfg /setactive $Matches[1]
+            Write-Host "High-performance power plan selected."
           } else {
-            Write-Host "NVIDIA GPU tool unavailable"
+            Write-Host "High-performance plan not available; keeping current plan."
           }
 
-      - name: Network Monitoring
-        shell: pwsh
-        run: |
-          Get-NetAdapter |
-            Select-Object Name, Status, LinkSpeed
-
-          Get-NetIPConfiguration |
-            Select-Object InterfaceAlias, IPv4Address
-
-      - name: RDP Security
-        shell: pwsh
-        run: |
-          $base = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
-          $rdp = Get-ItemProperty $base
-          $nla = Get-ItemProperty "$base\WinStations\RDP-Tcp"
-
-          Write-Host "RDP Disabled:" $rdp.fDenyTSConnections
-          Write-Host "NLA Enabled:" ($nla.UserAuthentication -eq 1)
-
-      - name: MT5 Detection
-        shell: pwsh
-        run: |
-          $paths = @(
-            "C:\Program Files\MetaTrader 5\terminal64.exe",
-            "C:\Program Files (x86)\MetaTrader 5\terminal.exe"
-          )
-
-          foreach ($p in $paths) {
-            if (Test-Path $p) {
-              Write-Host "MT5 FOUND:" $p
-            }
+          # Reduce unnecessary UI effects for a more responsive remote desktop.
+          try {
+            Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' `
+              -Name VisualFXSetting -Value 2 -Type DWord -Force
+            Write-Host "Visual effects set to performance preference."
+          } catch {
+            Write-Host "Could not change visual effects: $($_.Exception.Message)"
           }
 
-      - name: Final Status
+          # Do not overclock, alter CPU voltage, or claim hardware upgrades.
+          Write-Host "Optimization complete. Hardware limits remain unchanged."
+
+      - name: Configure RDP Securely
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Add a strong RDP_PASSWORD secret in GitHub repository Settings > Secrets and variables > Actions."
+          }
+          if ($env:RDP_PASSWORD.Length -lt 16) {
+            throw "RDP_PASSWORD must be at least 16 characters."
+          }
+
+          # Keep Network Level Authentication enabled.
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' `
+            -Name fDenyTSConnections -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name UserAuthentication -Value 1 -Force
+
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          $user = Get-LocalUser -Name 'RDP' -ErrorAction SilentlyContinue
+
+          if ($null -eq $user) {
+            New-LocalUser -Name 'RDP' -Password $securePassword `
+              -Description 'Temporary RDP access for this workflow' `
+              -AccountNeverExpires | Out-Null
+          } else {
+            Set-LocalUser -Name 'RDP' -Password $securePassword
+          }
+
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'RDP' -ErrorAction SilentlyContinue
+
+          # Restrict RDP firewall access to Tailscale IPv4 address space.
+          Get-NetFirewallRule -DisplayName 'RDP-Tailscale-Only' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'RDP-Tailscale-Only' `
+            -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 `
+            -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+          Write-Host "RDP configured with NLA enabled and Tailscale-only firewall scope."
+
+      - name: Install Tailscale
         shell: pwsh
         run: |
-          Write-Host "KOY WINDOWS ULTRA V10 COMPLETE"
-          Write-Host "GitHub Hosted Runner - Temporary"
+          $ErrorActionPreference = "Stop"
+          $installer = Join-Path $env:TEMP 'tailscale-setup.msi'
+          Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' `
+            -OutFile $installer
+          Start-Process msiexec.exe -ArgumentList @('/i', "`"$installer`"", '/quiet', '/norestart') -Wait
+          Remove-Item $installer -Force
+          if (-not (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe")) {
+            throw "Tailscale installation did not complete."
+          }
+
+      - name: Connect to Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw "Add TAILSCALE_AUTHKEY in GitHub repository Settings > Secrets and variables > Actions."
+          }
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up "--authkey=$env:TAILSCALE_AUTHKEY" `
+            "--hostname=gh-rdp-$env:GITHUB_RUN_ID" --accept-dns=true
+
+          $tsIP = $null
+          for ($i = 0; $i -lt 20 -and -not $tsIP; $i++) {
+            Start-Sleep -Seconds 3
+            $candidate = (& $ts ip -4 2>$null | Select-Object -First 1)
+            if ($candidate -match '^100\.') { $tsIP = $candidate.Trim() }
+          }
+
+          if (-not $tsIP) { throw "Tailscale did not assign an IPv4 address." }
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Tailscale IPv4: $tsIP"
+
+      - name: Verify RDP and Show Connection Details
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $result = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+          Write-Host "RDP TCP test: $($result.TcpTestSucceeded)"
+          Write-Host "RDP address : $env:TAILSCALE_IP`:3389"
+          Write-Host "Username    : RDP"
+          Write-Host "Password    : stored securely in GitHub Secrets (not printed)"
+          if (-not $result.TcpTestSucceeded) {
+            Write-Warning "The local self-test may fail on hosted runners. Check Tailscale status and firewall rules."
+          }
+
+      - name: Keep Session Available
+        shell: pwsh
+        run: |
+          Write-Host "RDP session is running while this GitHub Actions job remains active."
+          Write-Host "Connect using the Tailscale IP shown above, username RDP, and your RDP_PASSWORD secret."
+          Write-Host "GitHub-hosted runners are temporary and the job will stop at its timeout."
+          while ($true) {
+            Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Runner active."
+            Start-Sleep -Seconds 300
+          }
