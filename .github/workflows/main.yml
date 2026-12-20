@@ -1,5 +1,4 @@
-
-name: KOY WINDOWS RDP V5 ULTRA
+name: KOY RDP V4 ULTRA
 
 on:
   workflow_dispatch:
@@ -8,189 +7,223 @@ permissions:
   contents: read
 
 concurrency:
-  group: koy-windows-rdp-v5
+  group: koy-rdp-v4
   cancel-in-progress: false
 
 jobs:
-  windows-rdp:
-    runs-on: [self-hosted, windows, x64, vps-2022]
-    timeout-minutes: 15
+  secure-rdp:
+    name: Configure Secure Windows RDP
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
 
     steps:
-
-      - name: Windows System Information
-        shell: powershell
+      - name: 1. Check Administrator and Secrets
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          ALLOWED_RDP_CIDR: ${{ secrets.ALLOWED_RDP_CIDR }}
         run: |
           $ErrorActionPreference = "Stop"
 
-          $os = Get-CimInstance Win32_OperatingSystem
-          $cpu = Get-CimInstance Win32_Processor
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 
-          $ram = [math]::Round(
-            $os.TotalVisibleMemorySize / 1MB, 2
-          )
-
-          $clock = [math]::Round(
-            $cpu.MaxClockSpeed / 1000, 2
-          )
-
-          $disk = Get-CimInstance Win32_LogicalDisk `
-            -Filter "DeviceID='C:'"
-
-          $free = [math]::Round(
-            $disk.FreeSpace / 1GB, 2
-          )
-
-          Write-Host "===== KOY V5 ULTRA ====="
-          Write-Host "OS: $($os.Caption)"
-          Write-Host "CPU: $($cpu.Name)"
-          Write-Host "CPU Max: $clock GHz"
-          Write-Host "Logical Processors: $($cpu.NumberOfLogicalProcessors)"
-          Write-Host "RAM: $ram GB"
-          Write-Host "Disk Free: $free GB"
-
-          if ($ram -lt 28) {
-            Write-Warning "RAM below 32GB target"
+          if (-not $principal.IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+          )) {
+            throw "Runner must run with Administrator privileges."
           }
 
-          if ($clock -lt 5.0) {
-            Write-Warning "CPU below 5GHz target"
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Missing RDP_PASSWORD GitHub Secret."
           }
 
-          if ($cpu.NumberOfLogicalProcessors -lt 8) {
-            Write-Warning "Below 8 vCPU target"
+          if ($env:RDP_PASSWORD.Length -lt 16) {
+            throw "RDP_PASSWORD must contain at least 16 characters."
           }
 
-      - name: NVIDIA GPU Detection
-        shell: powershell
+          if ([string]::IsNullOrWhiteSpace($env:ALLOWED_RDP_CIDR)) {
+            throw "Missing ALLOWED_RDP_CIDR GitHub Secret."
+          }
+
+          if ($env:ALLOWED_RDP_CIDR -notmatch '^100\.64\.0\.0/10$') {
+            throw "Use the Tailscale IPv4 range 100.64.0.0/10."
+          }
+
+          Write-Host "Security checks passed."
+
+      - name: 2. Configure Secure RDP
+        shell: pwsh
         run: |
-          $gpu = Get-CimInstance Win32_VideoController |
-            Where-Object {
-              $_.Name -match "NVIDIA"
-            }
+          $ErrorActionPreference = "Stop"
 
-          if (!$gpu) {
-            Write-Warning "NVIDIA GPU not detected"
-          }
-          else {
-            foreach ($device in $gpu) {
-              Write-Host "GPU: $($device.Name)"
-              Write-Host "Driver: $($device.DriverVersion)"
-              Write-Host "Status: $($device.Status)"
-            }
-          }
-
-          $nvidia = Get-Command nvidia-smi.exe `
-            -ErrorAction SilentlyContinue
-
-          if ($nvidia) {
-            & $nvidia.Source
-          }
-          elseif (Test-Path "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") {
-            & "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe"
-          }
-          else {
-            Write-Warning "NVIDIA management utility unavailable"
-          }
-
-      - name: Tailscale Health Check
-        shell: powershell
-        run: |
-          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
-
-          if (!(Test-Path $ts)) {
-            throw "Tailscale not installed"
-          }
-
-          & $ts status
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Tailscale status failed"
-          }
-
-          $ip = & $ts ip -4
-
-          Write-Host "Tailscale IP: $ip"
-
-      - name: Secure RDP Verification
-        shell: powershell
-        run: |
-          $rdpPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $rdpPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
           $tcpPath = "$rdpPath\WinStations\RDP-Tcp"
 
-          $rdp = Get-ItemProperty $rdpPath
-          $tcp = Get-ItemProperty $tcpPath
+          # Enable Remote Desktop
+          Set-ItemProperty -Path $rdpPath `
+            -Name "fDenyTSConnections" -Value 0
 
-          Write-Host "RDP Enabled: $($rdp.fDenyTSConnections -eq 0)"
-          Write-Host "NLA Enabled: $($tcp.UserAuthentication -eq 1)"
+          # Require Network Level Authentication
+          Set-ItemProperty -Path $tcpPath `
+            -Name "UserAuthentication" -Value 1
 
-          if ($tcp.UserAuthentication -ne 1) {
-            throw "NLA security check failed"
+          # Require secure TLS security layer
+          Set-ItemProperty -Path $tcpPath `
+            -Name "SecurityLayer" -Value 2
+
+          # Set strong RDP encryption
+          Set-ItemProperty -Path $tcpPath `
+            -Name "MinEncryptionLevel" -Value 3
+
+          # Configure Remote Desktop service
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+          Write-Host "Secure RDP configuration completed."
+
+      - name: 3. Create RDP User
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $username = "koyrdp"
+
+          $securePassword = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
+
+          $existingUser = Get-LocalUser -Name $username `
+            -ErrorAction SilentlyContinue
+
+          if ($existingUser) {
+            Set-LocalUser -Name $username `
+              -Password $securePassword
+          }
+          else {
+            New-LocalUser `
+              -Name $username `
+              -Password $securePassword `
+              -Description "KOY RDP V4 User"
+          }
+
+          # Add only to Remote Desktop Users
+          $rdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
+
+          $membership = Get-LocalGroupMember `
+            -Group $rdpGroup.Name `
+            -ErrorAction SilentlyContinue
+
+          if ($membership.Name -notcontains "$env:COMPUTERNAME\$username") {
+            Add-LocalGroupMember `
+              -Group $rdpGroup.Name `
+              -Member $username
+          }
+
+          Write-Host "RDP account configured."
+          Write-Host "Username: $username"
+          Write-Host "Password: Stored securely in GitHub Secrets."
+
+      - name: 4. Configure Restricted Firewall
+        shell: pwsh
+        env:
+          ALLOWED_RDP_CIDR: ${{ secrets.ALLOWED_RDP_CIDR }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Remove previous custom rule
+          Get-NetFirewallRule `
+            -DisplayName "KOY-RDP-V4" `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          # Allow RDP only from the Tailscale network
+          New-NetFirewallRule `
+            -DisplayName "KOY-RDP-V4" `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress $env:ALLOWED_RDP_CIDR `
+            -Action Allow `
+            -Profile Any
+
+          Write-Host "Restricted firewall rule created."
+
+      - name: 5. Verify RDP Configuration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $rdpPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+          $tcpPath = "$rdpPath\WinStations\RDP-Tcp"
+
+          $enabled = (Get-ItemProperty $rdpPath).fDenyTSConnections -eq 0
+          $nla = (Get-ItemProperty $tcpPath).UserAuthentication -eq 1
+          $tls = (Get-ItemProperty $tcpPath).SecurityLayer -eq 2
+
+          if (-not $enabled -or -not $nla -or -not $tls) {
+            throw "RDP security verification failed."
           }
 
           $service = Get-Service TermService
 
           if ($service.Status -ne "Running") {
-            throw "RDP service not running"
+            throw "RDP service is not running."
           }
 
-          Write-Host "RDP verification successful"
+          $listener = Get-NetTCPConnection `
+            -State Listen `
+            -LocalPort 3389 `
+            -ErrorAction SilentlyContinue
 
-      - name: MT5 Demo Installation Check
-        shell: powershell
+          if (-not $listener) {
+            throw "RDP TCP listener not detected."
+          }
+
+          Write-Host "RDP: ENABLED"
+          Write-Host "NLA: ENABLED"
+          Write-Host "TLS: ENABLED"
+          Write-Host "Firewall: RESTRICTED"
+          Write-Host "RDP verification successful."
+
+      - name: 6. Hardware Information
+        shell: pwsh
         run: |
-          $paths = @(
-            "$env:ProgramFiles\MetaTrader 5\terminal64.exe",
-            "${env:ProgramFiles(x86)}\MetaTrader 5\terminal.exe"
-          )
+          $ErrorActionPreference = "Stop"
 
-          $found = $false
-
-          foreach ($path in $paths) {
-            if (Test-Path $path) {
-              Write-Host "MT5: $path"
-              $found = $true
-            }
-          }
-
-          if (!$found) {
-            Write-Host "MT5 not installed"
-          }
-
-          Get-Process terminal64 `
-            -ErrorAction SilentlyContinue |
-            Select-Object ProcessName, CPU, WorkingSet64
-
-      - name: Resource Monitoring
-        shell: powershell
-        run: |
+          $cpu = Get-CimInstance Win32_Processor
+          $ram = Get-CimInstance Win32_ComputerSystem
+          $gpu = Get-CimInstance Win32_VideoController
           $os = Get-CimInstance Win32_OperatingSystem
 
-          $used = $os.TotalVisibleMemorySize -
-                  $os.FreePhysicalMemory
+          Write-Host "===== KOY RDP V4 HARDWARE ====="
 
-          $ramUsage = [math]::Round(
-            ($used / $os.TotalVisibleMemorySize) * 100, 2
-          )
+          Write-Host "OS: $($os.Caption)"
+          Write-Host "CPU: $($cpu.Name)"
+          Write-Host "Cores: $($cpu.NumberOfCores)"
+          Write-Host "Logical Processors: $($cpu.NumberOfLogicalProcessors)"
 
-          $cpu = Get-CimInstance `
-            Win32_PerfFormattedData_PerfOS_Processor `
-            -Filter "Name='_Total'"
+          $ramGB = [math]::Round($ram.TotalPhysicalMemory / 1GB, 2)
+          Write-Host "RAM: $ramGB GB"
 
-          Write-Host "RAM Usage: $ramUsage%"
-          Write-Host "CPU Usage: $($cpu.PercentProcessorTime)%"
+          foreach ($card in $gpu) {
+            Write-Host "GPU: $($card.Name)"
+          }
 
-      - name: Final System Report
-        if: always()
-        shell: powershell
+          Write-Host "================================"
+
+      - name: 7. Final Security Summary
+        shell: pwsh
         run: |
-          Write-Host "=================================="
-          Write-Host "KOY WINDOWS RDP V5 ULTRA"
-          Write-Host "=================================="
-          Write-Host "Windows Server 2022"
-          Write-Host "Tailscale Network"
-          Write-Host "Secure RDP / NLA"
-          Write-Host "NVIDIA GPU Detection"
-          Write-Host "MT5 Demo Monitoring"
-          Write-Host "CPU / RAM / Disk Monitoring"
-          Write-Host "=================================="
+          Write-Host "================================"
+          Write-Host "       KOY RDP V4 ULTRA"
+          Write-Host "================================"
+          Write-Host "Windows RDP: READY"
+          Write-Host "NLA: ENABLED"
+          Write-Host "TLS: ENABLED"
+          Write-Host "Firewall: VPN ONLY"
+          Write-Host "Account: koyrdp"
+          Write-Host "Port: 3389"
+          Write-Host "================================"
+          Write-Host "No password printed."
