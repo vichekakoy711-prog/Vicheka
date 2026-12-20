@@ -1,119 +1,223 @@
-name: KOY XFCE + Tailscale + RustDesk V2
+name: KOY XFCE + Tailscale + RustDesk PRO
 
 on:
   workflow_dispatch:
+    inputs:
+      desktop_resolution:
+        description: "Virtual desktop resolution"
+        type: choice
+        required: true
+        default: "1600x900"
+        options:
+          - "1280x720"
+          - "1600x900"
+          - "1920x1080"
 
 permissions:
   contents: read
 
 concurrency:
-  group: koy-xfce-${{ github.ref }}
+  group: koy-xfce-pro-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   desktop:
+    name: Start private remote desktop
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+
     env:
+      DEBIAN_FRONTEND: noninteractive
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
       RUSTDESK_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
-      TAILSCALE_HOSTNAME: koy-xfce-${{ github.run_id }}
-      DEBIAN_FRONTEND: noninteractive
+      TAILSCALE_HOSTNAME: koy-xfce-pro-${{ github.run_id }}
+      DESKTOP_RESOLUTION: ${{ inputs.desktop_resolution }}
 
     steps:
-      - name: Validate required secrets
+      - name: Validate secrets and settings
         shell: bash
         run: |
-          set -euo pipefail
-          [[ -n "$TAILSCALE_AUTHKEY" ]] || { echo 'Missing GitHub Secret: TAILSCALE_AUTHKEY'; exit 1; }
-          [[ -n "$RUSTDESK_PASSWORD" ]] || { echo 'Missing GitHub Secret: RUSTDESK_PASSWORD'; exit 1; }
-          if [[ ${#RUSTDESK_PASSWORD} -lt 12 ]]; then
-            echo 'RUSTDESK_PASSWORD must be at least 12 characters.'
+          set -Eeuo pipefail
+          [[ -n "${TAILSCALE_AUTHKEY:-}" ]] || {
+            echo "::error::Missing repository secret TAILSCALE_AUTHKEY"
+            exit 1
+          }
+          [[ -n "${RUSTDESK_PASSWORD:-}" ]] || {
+            echo "::error::Missing repository secret RUSTDESK_PASSWORD"
+            exit 1
+          }
+          if (( ${#RUSTDESK_PASSWORD} < 16 )); then
+            echo "::error::RUSTDESK_PASSWORD must be at least 16 characters."
             exit 1
           fi
+          case "$DESKTOP_RESOLUTION" in
+            1280x720|1600x900|1920x1080) ;;
+            *) echo "::error::Invalid desktop resolution"; exit 1 ;;
+          esac
 
-      - name: Install XFCE and virtual display
+      - name: Install desktop packages
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            xfce4 xfce4-terminal dbus-x11 xvfb x11-xserver-utils curl wget ca-certificates
-          mkdir -p "$HOME/.config"
-          printf '%s\n' 'startxfce4' > "$HOME/.xsession"
+            xfce4 xfce4-terminal dbus-x11 xvfb x11-xserver-utils \
+            curl wget ca-certificates
 
-      - name: Install and connect Tailscale
+      - name: Install Tailscale and join private tailnet
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           curl -fsSL https://tailscale.com/install.sh | sudo sh
           sudo tailscale up \
             --authkey="$TAILSCALE_AUTHKEY" \
             --hostname="$TAILSCALE_HOSTNAME" \
-            --accept-dns=true
-          echo 'Tailscale IPv4:'
-          sudo tailscale ip -4
+            --ephemeral \
+            --accept-dns=true \
+            --accept-routes=false
+
+          echo "TAILSCALE_IPV4=$(sudo tailscale ip -4 | head -n 1)" >> "$GITHUB_ENV"
+          sudo tailscale status
 
       - name: Install RustDesk
         shell: bash
         run: |
-          set -euo pipefail
-          # Pin a known release; update this version deliberately when needed.
-          RUSTDESK_VERSION='1.5.4'
+          set -Eeuo pipefail
+          # Release version is pinned to make upgrades deliberate and repeatable.
+          RUSTDESK_VERSION="1.5.4"
           DEB="rustdesk-${RUSTDESK_VERSION}-x86_64.deb"
           URL="https://github.com/rustdesk/rustdesk/releases/download/${RUSTDESK_VERSION}/${DEB}"
-          curl -fL "$URL" -o /tmp/rustdesk.deb
-          sudo apt-get install -y /tmp/rustdesk.deb
 
-      - name: Start virtual XFCE desktop and RustDesk
+          curl --retry 4 --retry-delay 3 --retry-all-errors -fL "$URL" -o /tmp/rustdesk.deb
+          sudo apt-get install -y /tmp/rustdesk.deb
+          command -v rustdesk
+
+      - name: Start virtual display and XFCE
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           export DISPLAY=:99
           export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
           mkdir -p "$XDG_RUNTIME_DIR"
           chmod 700 "$XDG_RUNTIME_DIR"
 
-          Xvfb :99 -screen 0 1600x900x24 -ac +extension RANDR >/tmp/xvfb.log 2>&1 &
+          Xvfb :99 -screen 0 "${DESKTOP_RESOLUTION}x24" -ac +extension RANDR \
+            >/tmp/xvfb.log 2>&1 &
           echo $! >/tmp/xvfb.pid
-          sleep 3
+
+          for attempt in {1..20}; do
+            if xdpyinfo -display :99 >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          xdpyinfo -display :99 >/dev/null
 
           dbus-run-session -- startxfce4 >/tmp/xfce.log 2>&1 &
           echo $! >/tmp/xfce.pid
-          sleep 8
+          sleep 10
 
-          # Set a private access password from GitHub Secrets (never print it).
-          rustdesk --password "$RUSTDESK_PASSWORD"
-          rustdesk --option direct-server Y || true
-          nohup rustdesk >/tmp/rustdesk.log 2>&1 &
-          sleep 8
-
-          RUSTDESK_ID="$(rustdesk --get-id 2>/dev/null | tail -n 1 | tr -d '\r')"
-          if [[ -z "$RUSTDESK_ID" ]]; then
-            echo 'Could not obtain RustDesk ID. Check /tmp/rustdesk.log.'
-            tail -n 80 /tmp/rustdesk.log || true
+          if ! pgrep -x xfce4-session >/dev/null || ! pgrep -x xfwm4 >/dev/null; then
+            echo "::error::XFCE did not start. Recent log:"
+            tail -n 80 /tmp/xfce.log || true
             exit 1
           fi
+
+      - name: Configure and start RustDesk
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export DISPLAY=:99
+          export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+
+          # Password is sourced only from the encrypted GitHub repository secret.
+          rustdesk --password "$RUSTDESK_PASSWORD"
+          nohup rustdesk >/tmp/rustdesk.log 2>&1 &
+          echo $! >/tmp/rustdesk.pid
+
+          RUSTDESK_ID=""
+          for attempt in {1..30}; do
+            RUSTDESK_ID="$(rustdesk --get-id 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+            if [[ -n "$RUSTDESK_ID" ]]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [[ -z "$RUSTDESK_ID" ]]; then
+            echo "::error::RustDesk ID was not available."
+            tail -n 100 /tmp/rustdesk.log || true
+            exit 1
+          fi
+
           echo "RUSTDESK_ID=$RUSTDESK_ID" >> "$GITHUB_ENV"
 
-      - name: Show connection details
+      - name: Verify desktop services
         shell: bash
         run: |
-          set -euo pipefail
-          echo '=== KOY XFCE DESKTOP READY ==='
-          echo "RustDesk ID: $RUSTDESK_ID"
-          echo 'Tailscale IPv4:'
-          sudo tailscale ip -4
-          echo 'RustDesk password: configured from GitHub Secret (not displayed)'
-          echo 'Connect from Android using RustDesk. Both devices must be on the same Tailscale network for private-network access.'
+          set -Eeuo pipefail
+          sudo tailscale status
+          xdpyinfo -display :99 >/dev/null
+          pgrep -x xfce4-session
+          pgrep -x xfwm4
+          pgrep -x rustdesk
+          echo "Desktop and remote-access processes are running."
 
-      - name: Keep session alive
+      - name: Connection information
+        if: success()
         shell: bash
         run: |
-          echo 'Runner will remain active until the job timeout or cancellation.'
+          {
+            echo "## KOY XFCE + Tailscale + RustDesk PRO"
+            echo ""
+            echo "- Status: started"
+            echo "- Desktop: XFCE on Xvfb"
+            echo "- Resolution: ${DESKTOP_RESOLUTION}"
+            echo "- Tailscale hostname: ${TAILSCALE_HOSTNAME}"
+            echo "- Tailscale IPv4: ${TAILSCALE_IPV4}"
+            echo "- RustDesk ID: ${RUSTDESK_ID}"
+            echo "- RustDesk password: stored in GitHub Secret; not printed"
+            echo ""
+            echo "Connect your Android device to the same Tailscale network first."
+            echo "Then open RustDesk and use the displayed RustDesk ID and your secret password."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Tailscale IPv4: ${TAILSCALE_IPV4}"
+          echo "RustDesk ID: ${RUSTDESK_ID}"
+          echo "Password is not displayed."
+
+      - name: Keep session alive and monitor
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "Session remains active until timeout or manual cancellation."
           while true; do
-            sleep 300
-            sudo tailscale status || true
-            pgrep -a Xvfb || true
-            pgrep -a rustdesk || true
+            sleep 60
+
+            if ! xdpyinfo -display :99 >/dev/null 2>&1; then
+              echo "::error::Virtual display stopped."
+              exit 1
+            fi
+            if ! pgrep -x rustdesk >/dev/null; then
+              echo "::error::RustDesk stopped."
+              tail -n 100 /tmp/rustdesk.log || true
+              exit 1
+            fi
+            if ! sudo tailscale status >/dev/null 2>&1; then
+              echo "::warning::Tailscale status check failed; retrying next cycle."
+            fi
+          done
+
+      - name: Cleanup background services
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if command -v tailscale >/dev/null 2>&1; then
+            sudo tailscale down
+          fi
+          for pidfile in /tmp/rustdesk.pid /tmp/xfce.pid /tmp/xvfb.pid; do
+            if [[ -f "$pidfile" ]]; then
+              kill "$(cat "$pidfile")" 2>/dev/null || true
+            fi
           done
