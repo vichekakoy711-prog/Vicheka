@@ -1,5 +1,4 @@
-
-name: KOY RDP V4.2 - MT5 Telegram
+name: Setup XFCE Runner + Tailscale
 
 on:
   workflow_dispatch:
@@ -8,147 +7,73 @@ permissions:
   contents: read
 
 jobs:
-  windows-2022:
-    runs-on: windows-2022
-    timeout-minutes: 30
+  setup-gui-runner:
+    runs-on: ubuntu-latest
+    env:
+      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      USERNAME: runner
+      PASSWORD: runner
+      TAILSCALE_HOSTNAME: gh-xfce-${{ github.run_id }}
 
     steps:
-      - name: 1. Initialize Windows
-        shell: pwsh
+      - uses: actions/checkout@v4
+
+      - name: Ensure runner user has sudo
         run: |
-          $ErrorActionPreference = "Stop"
-          Write-Host "KOY RDP V4.2"
-          Get-ComputerInfo |
-            Select-Object WindowsProductName, WindowsVersion
+          echo "${USERNAME}:${PASSWORD}" | sudo chpasswd
+          echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/${USERNAME}
 
-      - name: 2. Install MetaTrader 5
-        shell: pwsh
+      - name: Install XFCE
         run: |
-          $ErrorActionPreference = "Stop"
+          echo ">>> Installing lightweight XFCE Desktop..."
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xfce4 xfce4-goodies xorg dbus-x11
 
-          $installer = "$env:TEMP\mt5setup.exe"
-          $mt5Path = "C:\MT5"
-
-          New-Item -ItemType Directory `
-            -Path $mt5Path -Force | Out-Null
-
-          $url = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
-
-          Write-Host "Downloading official MT5 installer..."
-
-          Invoke-WebRequest `
-            -Uri $url `
-            -OutFile $installer
-
-          if ((Get-Item $installer).Length -lt 100KB) {
-            throw "MT5 installer download is invalid."
-          }
-
-          $signature = Get-AuthenticodeSignature $installer
-
-          if ($signature.Status -ne "Valid") {
-            throw "MT5 installer signature verification failed."
-          }
-
-          Write-Host "Installing MT5..."
-
-          $process = Start-Process `
-            -FilePath $installer `
-            -ArgumentList "/auto", "/path:`"$mt5Path`"" `
-            -Wait -PassThru
-
-          if ($process.ExitCode -ne 0) {
-            throw "MT5 installation failed: $($process.ExitCode)"
-          }
-
-          $terminal = Join-Path $mt5Path "terminal64.exe"
-
-          if (-not (Test-Path $terminal)) {
-            throw "MT5 terminal64.exe not found."
-          }
-
-          Write-Host "MT5 installation successful."
-
-      - name: 3. Install Telegram Desktop
-        shell: pwsh
+          # set up xfce user
+          echo "startxfce4" | sudo tee /home/${USERNAME}/.xsession
+          sudo chown ${USERNAME}:${USERNAME} /home/${USERNAME}/.xsession
+          
+      - name: Install Tailscale
         run: |
-          $ErrorActionPreference = "Stop"
-
-          $winget = Get-Command winget.exe `
-            -ErrorAction SilentlyContinue
-
-          if (-not $winget) {
-            throw "WinGet is not available on this runner."
-          }
-
-          Write-Host "Installing Telegram Desktop..."
-
-          winget install `
-            --id Telegram.TelegramDesktop `
-            --exact `
-            --silent `
-            --accept-package-agreements `
-            --accept-source-agreements `
-            --disable-interactivity
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Telegram installation failed."
-          }
-
-          Write-Host "Telegram installation completed."
-
-      - name: 4. Configure Secure RDP Settings
-        shell: pwsh
+          echo ">>> Installing Tailscale..."
+          curl -fsSL https://tailscale.com/install.sh | sudo sh
+          sudo tailscale up --authkey "${TAILSCALE_AUTHKEY}" --hostname "${TAILSCALE_HOSTNAME}"
+          sudo tailscale ip -4
+          
+      - name: Install and start RustDesk
         run: |
-          $ErrorActionPreference = "Stop"
+          curl -fsSL -o rustdesk.deb "https://github.com/rustdesk/rustdesk/releases/download/1.5.4/rustdesk-1.5.4-x86_64.deb"
+          sudo apt-get install -y -qq ./rustdesk.deb xvfb
 
-          $rdp = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
-          $tcp = "$rdp\WinStations\RDP-Tcp"
+          # Virtual display + XFCE session
+          Xvfb :99 -screen 0 1920x1080x24 &
+          sleep 2
+          export DISPLAY=:99
+          dbus-launch startxfce4 &
+          sleep 5
 
-          # Keep public RDP access disabled
-          Set-ItemProperty -Path $rdp `
-            -Name fDenyTSConnections -Value 1
+          # Start RustDesk's service
+          sudo systemctl enable --now rustdesk
+          nohup rustdesk >/tmp/rustdesk.log 2>&1 &
+          sleep 5
 
-          # Keep firewall enabled
-          Set-NetFirewallProfile `
-            -Profile Domain,Private,Public `
-            -Enabled True
+          # Permanent password + direct IP access (so no rustdesk relay/ID server needed)
+          sudo rustdesk --password "runner"
+          sudo rustdesk --option direct-server Y
+          # Save the ID for later steps
+          RUSTDESK_ID=$(rustdesk --get-id | tail -n1)
+          echo "RUSTDESK_ID=${RUSTDESK_ID}" >> "$GITHUB_ENV"
 
-          Write-Host "Public RDP access remains disabled."
-
-      - name: 5. Hardware Report
-        shell: pwsh
+      - name: Connection Info + Keep Alive
         run: |
-          $cpu = Get-CimInstance Win32_Processor
-          $sys = Get-CimInstance Win32_ComputerSystem
-          $gpu = Get-CimInstance Win32_VideoController
-
-          Write-Host "===== KOY HARDWARE ====="
-          Write-Host "CPU: $($cpu.Name)"
-          Write-Host "Cores: $($cpu.NumberOfCores)"
-          Write-Host "Threads: $($cpu.NumberOfLogicalProcessors)"
-
-          $ram = [math]::Round(
-            $sys.TotalPhysicalMemory / 1GB, 2
-          )
-
-          Write-Host "RAM: $ram GB"
-
-          foreach ($g in $gpu) {
-            Write-Host "GPU: $($g.Name)"
-          }
-
-      - name: 6. Verify Applications
-        shell: pwsh
-        run: |
-          $mt5 = "C:\MT5\terminal64.exe"
-
-          if (-not (Test-Path $mt5)) {
-            throw "MT5 verification failed."
-          }
-
-          Write-Host "MT5: INSTALLED"
-          Write-Host "Telegram: Installation step completed"
-          Write-Host "Public Tunnel: DISABLED"
-          Write-Host "Public RDP: DISABLED"
-          Write-Host "KOY RDP V4.2 completed."
+          echo "=== FINAL CONNECTION INFO ==="
+          echo "RustDesk ID: ${RUSTDESK_ID}"
+          echo "Tailscale IPs:"
+          sudo tailscale ip -4 || true
+          echo "Username: runner"
+          echo "Password: runner"
+          echo ">>> Connect with a RustDesk Client (use the Tailscale IP for direct connection)."
+          echo ">>> Keeping runner alive..."
+          while true; do
+            sleep 600
+          done
