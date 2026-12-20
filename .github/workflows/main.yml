@@ -1,5 +1,5 @@
 
-name: KOY WINDOWS RDP V4 PRO
+name: KOY WINDOWS RDP V5 ULTRA
 
 on:
   workflow_dispatch:
@@ -7,13 +7,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: koy-windows-rdp-v5
+  cancel-in-progress: false
+
 jobs:
   windows-rdp:
     runs-on: [self-hosted, windows, x64, vps-2022]
     timeout-minutes: 15
 
     steps:
-      - name: Check Windows System
+
+      - name: Windows System Information
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
@@ -36,10 +41,10 @@ jobs:
             $disk.FreeSpace / 1GB, 2
           )
 
-          Write-Host "=== KOY WINDOWS RDP V4 ==="
+          Write-Host "===== KOY V5 ULTRA ====="
           Write-Host "OS: $($os.Caption)"
           Write-Host "CPU: $($cpu.Name)"
-          Write-Host "CPU Max Clock: $clock GHz"
+          Write-Host "CPU Max: $clock GHz"
           Write-Host "Logical Processors: $($cpu.NumberOfLogicalProcessors)"
           Write-Host "RAM: $ram GB"
           Write-Host "Disk Free: $free GB"
@@ -56,52 +61,82 @@ jobs:
             Write-Warning "Below 8 vCPU target"
           }
 
-      - name: Check Tailscale
+      - name: NVIDIA GPU Detection
+        shell: powershell
+        run: |
+          $gpu = Get-CimInstance Win32_VideoController |
+            Where-Object {
+              $_.Name -match "NVIDIA"
+            }
+
+          if (!$gpu) {
+            Write-Warning "NVIDIA GPU not detected"
+          }
+          else {
+            foreach ($device in $gpu) {
+              Write-Host "GPU: $($device.Name)"
+              Write-Host "Driver: $($device.DriverVersion)"
+              Write-Host "Status: $($device.Status)"
+            }
+          }
+
+          $nvidia = Get-Command nvidia-smi.exe `
+            -ErrorAction SilentlyContinue
+
+          if ($nvidia) {
+            & $nvidia.Source
+          }
+          elseif (Test-Path "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") {
+            & "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe"
+          }
+          else {
+            Write-Warning "NVIDIA management utility unavailable"
+          }
+
+      - name: Tailscale Health Check
         shell: powershell
         run: |
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
           if (!(Test-Path $ts)) {
-            throw "Tailscale is not installed."
+            throw "Tailscale not installed"
           }
 
-          $status = & $ts status
+          & $ts status
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Tailscale connection check failed."
+            throw "Tailscale status failed"
           }
 
           $ip = & $ts ip -4
 
-          Write-Host "Tailscale Status:"
-          Write-Host $status
-          Write-Host "Private IP: $ip"
+          Write-Host "Tailscale IP: $ip"
 
-      - name: Check Secure RDP
+      - name: Secure RDP Verification
         shell: powershell
         run: |
-          $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
-          $tcp = "$path\WinStations\RDP-Tcp"
+          $rdpPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $tcpPath = "$rdpPath\WinStations\RDP-Tcp"
 
-          $rdp = Get-ItemProperty $path
-          $security = Get-ItemProperty $tcp
+          $rdp = Get-ItemProperty $rdpPath
+          $tcp = Get-ItemProperty $tcpPath
 
           Write-Host "RDP Enabled: $($rdp.fDenyTSConnections -eq 0)"
-          Write-Host "NLA Enabled: $($security.UserAuthentication -eq 1)"
+          Write-Host "NLA Enabled: $($tcp.UserAuthentication -eq 1)"
 
-          if ($security.UserAuthentication -ne 1) {
-            throw "NLA is disabled."
+          if ($tcp.UserAuthentication -ne 1) {
+            throw "NLA security check failed"
           }
 
           $service = Get-Service TermService
 
           if ($service.Status -ne "Running") {
-            throw "RDP service is not running."
+            throw "RDP service not running"
           }
 
-          Write-Host "RDP security check passed."
+          Write-Host "RDP verification successful"
 
-      - name: Check MT5
+      - name: MT5 Demo Installation Check
         shell: powershell
         run: |
           $paths = @(
@@ -113,14 +148,18 @@ jobs:
 
           foreach ($path in $paths) {
             if (Test-Path $path) {
-              Write-Host "MT5 Found: $path"
+              Write-Host "MT5: $path"
               $found = $true
             }
           }
 
           if (!$found) {
-            Write-Host "MT5 is not installed."
+            Write-Host "MT5 not installed"
           }
+
+          Get-Process terminal64 `
+            -ErrorAction SilentlyContinue |
+            Select-Object ProcessName, CPU, WorkingSet64
 
       - name: Resource Monitoring
         shell: powershell
@@ -134,26 +173,24 @@ jobs:
             ($used / $os.TotalVisibleMemorySize) * 100, 2
           )
 
-          $cpuUsage = Get-CimInstance `
+          $cpu = Get-CimInstance `
             Win32_PerfFormattedData_PerfOS_Processor `
             -Filter "Name='_Total'"
 
           Write-Host "RAM Usage: $ramUsage%"
-          Write-Host "CPU Usage: $($cpuUsage.PercentProcessorTime)%"
+          Write-Host "CPU Usage: $($cpu.PercentProcessorTime)%"
 
-          Get-Process -Name terminal64 `
-            -ErrorAction SilentlyContinue |
-            Select-Object ProcessName, CPU, WorkingSet64
-
-      - name: Final Report
+      - name: Final System Report
         if: always()
         shell: powershell
         run: |
-          Write-Host "================================"
-          Write-Host "KOY WINDOWS RDP V4 PRO"
-          Write-Host "SYSTEM CHECK COMPLETE"
-          Write-Host "================================"
+          Write-Host "=================================="
+          Write-Host "KOY WINDOWS RDP V5 ULTRA"
+          Write-Host "=================================="
           Write-Host "Windows Server 2022"
-          Write-Host "Tailscale + Secure RDP"
+          Write-Host "Tailscale Network"
+          Write-Host "Secure RDP / NLA"
+          Write-Host "NVIDIA GPU Detection"
           Write-Host "MT5 Demo Monitoring"
-          Write-Host "================================"
+          Write-Host "CPU / RAM / Disk Monitoring"
+          Write-Host "=================================="
