@@ -1,136 +1,65 @@
 
-name: KOY VPS - Windows Server 2022
+name: KOY VPS V3 PRO
 
 on:
   workflow_dispatch:
 
+  schedule:
+    - cron: "0 */6 * * *"
+
 permissions:
   contents: read
 
+concurrency:
+  group: koy-vps-v3
+  cancel-in-progress: false
+
 jobs:
-  setup-vps:
+  koy-vps:
     runs-on: [self-hosted, windows, x64, vps-2022]
     timeout-minutes: 15
 
-    env:
-      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-      RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
-      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-
     steps:
-      - name: Configure Windows VPS
+      - name: Windows System Information
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
 
-          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cpu = Get-CimInstance Win32_Processor
 
-          if (-not $principal.IsInRole(
-            [Security.Principal.WindowsBuiltInRole]::Administrator
-          )) {
-            throw "Administrator permission required."
+          $ram = [math]::Round(
+            $os.TotalVisibleMemorySize / 1MB, 2
+          )
+
+          $disk = Get-CimInstance Win32_LogicalDisk `
+            -Filter "DeviceID='C:'"
+
+          $diskFree = [math]::Round(
+            $disk.FreeSpace / 1GB, 2
+          )
+
+          Write-Host "===== KOY VPS V3 PRO ====="
+          Write-Host "OS: $($os.Caption)"
+          Write-Host "RAM: $ram GB"
+          Write-Host "CPU: $($cpu.Name)"
+          Write-Host "Cores: $($cpu.NumberOfCores)"
+          Write-Host "Threads: $($cpu.NumberOfLogicalProcessors)"
+          Write-Host "Disk Free: $diskFree GB"
+
+          if ($ram -lt 28) {
+            Write-Warning "RAM below 32GB target."
           }
 
-          if (!$env:TAILSCALE_AUTHKEY -or
-              !$env:RDP_USERNAME -or
-              !$env:RDP_PASSWORD) {
-            throw "Required GitHub Secrets are missing."
+          if ($cpu.NumberOfLogicalProcessors -lt 8) {
+            Write-Warning "CPU below 8 vCPU target."
           }
 
-          if ($env:RDP_USERNAME -notmatch '^[A-Za-z0-9._-]{3,20}$') {
-            throw "Invalid RDP username."
+          if ($diskFree -lt 50) {
+            Write-Warning "Low disk space."
           }
 
-          # Enable RDP with NLA
-          $rdpPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
-          $tcpPath = "$rdpPath\WinStations\RDP-Tcp"
-
-          Set-ItemProperty $rdpPath `
-            -Name fDenyTSConnections -Value 0
-
-          Set-ItemProperty $tcpPath `
-            -Name UserAuthentication -Value 1
-
-          Set-ItemProperty $tcpPath `
-            -Name SecurityLayer -Value 2
-
-          # Create or update dedicated RDP user
-          $securePassword = ConvertTo-SecureString `
-            $env:RDP_PASSWORD -AsPlainText -Force
-
-          $user = Get-LocalUser -Name $env:RDP_USERNAME `
-            -ErrorAction SilentlyContinue
-
-          if (!$user) {
-            New-LocalUser `
-              -Name $env:RDP_USERNAME `
-              -Password $securePassword `
-              -Description "KOY VPS Remote User" `
-              -AccountNeverExpires
-          }
-          else {
-            Set-LocalUser `
-              -Name $env:RDP_USERNAME `
-              -Password $securePassword
-          }
-
-          $group = Get-LocalGroup -SID 'S-1-5-32-555'
-          $member = Get-LocalGroupMember -Group $group `
-            -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "*\$($env:RDP_USERNAME)" }
-
-          if (!$member) {
-            Add-LocalGroupMember `
-              -Group $group `
-              -Member $env:RDP_USERNAME
-          }
-
-          # Restrict RDP firewall access
-          Get-NetFirewallRule -DisplayGroup "Remote Desktop" `
-            -ErrorAction SilentlyContinue |
-            Disable-NetFirewallRule
-
-          New-NetFirewallRule `
-            -DisplayName "KOY-RDP-Tailscale-Only" `
-            -Direction Inbound `
-            -Protocol TCP `
-            -LocalPort 3389 `
-            -RemoteAddress "100.64.0.0/10" `
-            -Action Allow `
-            -Profile Any
-
-          # Start Remote Desktop service
-          Set-Service TermService -StartupType Automatic
-          Start-Service TermService
-
-          Write-Host "Windows RDP configuration completed."
-
-      - name: Install Tailscale
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
-          $installer = "$env:TEMP\tailscale-setup.msi"
-
-          Invoke-WebRequest -Uri $url `
-            -OutFile $installer -UseBasicParsing
-
-          $process = Start-Process msiexec.exe `
-            -ArgumentList "/i `"$installer`" /qn /norestart" `
-            -Wait -PassThru
-
-          if ($process.ExitCode -notin @(0, 3010)) {
-            throw "Tailscale installation failed."
-          }
-
-          Remove-Item $installer -Force
-
-          Set-Service Tailscale -StartupType Automatic
-          Start-Service Tailscale
-
-      - name: Connect Tailscale
+      - name: Tailscale Health Check
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
@@ -138,72 +67,94 @@ jobs:
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
           if (!(Test-Path $ts)) {
-            throw "Tailscale executable not found."
+            throw "Tailscale not installed."
           }
 
-          & $ts up `
-            "--authkey=$env:TAILSCALE_AUTHKEY" `
-            "--hostname=koy-vps-$env:COMPUTERNAME" `
-            "--accept-dns=false"
+          $status = & $ts status
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Tailscale connection failed."
+            throw "Tailscale status failed."
           }
 
-          $ip = $null
+          Write-Host $status
 
-          for ($i = 0; $i -lt 12; $i++) {
-            $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+          $ip = & $ts ip -4
 
-            if ($ip -match '^100\.') {
-              break
-            }
+          Write-Host "Tailscale IP: $ip"
 
-            Start-Sleep -Seconds 5
-          }
-
-          if ($ip -notmatch '^100\.') {
-            throw "Tailscale IP not assigned."
-          }
-
-          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
-
-          Write-Host "Tailscale connected."
-          Write-Host "Private IP: $ip"
-
-      - name: Verify RDP
+      - name: RDP Security Check
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
 
+          $rdp = Get-ItemProperty `
+            'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+
+          $tcp = Get-ItemProperty `
+            'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+
+          Write-Host "RDP Enabled: $($rdp.fDenyTSConnections -eq 0)"
+          Write-Host "NLA Enabled: $($tcp.UserAuthentication -eq 1)"
+
           $service = Get-Service TermService
 
-          if ($service.Status -ne "Running") {
-            throw "RDP service is not running."
+          Write-Host "RDP Service: $($service.Status)"
+
+          if ($tcp.UserAuthentication -ne 1) {
+            throw "NLA must be enabled."
           }
 
-          $port = Get-NetTCPConnection `
-            -LocalPort 3389 `
-            -State Listen `
-            -ErrorAction SilentlyContinue
-
-          if (!$port) {
-            throw "RDP port is not listening."
-          }
-
-          Write-Host "RDP service verified."
-          Write-Host "Private IP: $env:TAILSCALE_IP"
-          Write-Host "Username: $env:RDP_USERNAME"
-          Write-Host "Port: 3389"
-
-      - name: Complete
+      - name: MT5 Installation Check
         shell: powershell
         run: |
-          Write-Host "================================"
-          Write-Host "KOY VPS SETUP COMPLETED"
-          Write-Host "================================"
-          Write-Host "Tailscale: Connected"
-          Write-Host "RDP: Enabled with NLA"
-          Write-Host "Private IP: $env:TAILSCALE_IP"
-          Write-Host "Username: $env:RDP_USERNAME"
-          Write-Host "================================"
+          $paths = @(
+            "$env:ProgramFiles\MetaTrader 5\terminal64.exe",
+            "${env:ProgramFiles(x86)}\MetaTrader 5\terminal.exe"
+          )
+
+          $found = $false
+
+          foreach ($path in $paths) {
+            if (Test-Path $path) {
+              Write-Host "MT5 Installed: $path"
+              $found = $true
+            }
+          }
+
+          if (!$found) {
+            Write-Host "MT5 not installed."
+          }
+
+      - name: Process Health
+        shell: powershell
+        run: |
+          $cpu = Get-CimInstance Win32_Processor
+          $memory = Get-CimInstance Win32_OperatingSystem
+
+          $used = $memory.TotalVisibleMemorySize -
+                  $memory.FreePhysicalMemory
+
+          $usage = [math]::Round(
+            ($used / $memory.TotalVisibleMemorySize) * 100, 2
+          )
+
+          Write-Host "RAM Usage: $usage%"
+
+          Get-Process -Name terminal64 `
+            -ErrorAction SilentlyContinue |
+            Select-Object ProcessName, CPU, WorkingSet64
+
+          Write-Host "Health check complete."
+
+      - name: Final Report
+        if: always()
+        shell: powershell
+        run: |
+          Write-Host "=============================="
+          Write-Host "KOY VPS V3 PRO"
+          Write-Host "SYSTEM CHECK COMPLETED"
+          Write-Host "=============================="
+          Write-Host "Windows Server 2022"
+          Write-Host "Tailscale / RDP / MT5"
+          Write-Host "Demo monitoring only"
+          Write-Host "=============================="
