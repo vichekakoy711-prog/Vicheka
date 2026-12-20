@@ -1,5 +1,5 @@
 
-name: KOY WINDOWS ULTRA V7
+name: KOY WINDOWS ULTRA V10
 
 on:
   workflow_dispatch:
@@ -8,43 +8,88 @@ permissions:
   contents: read
 
 jobs:
-  ultra-system:
+  ultra:
     runs-on: windows-2022
     timeout-minutes: 30
 
     steps:
-      - name: System Hardware Report
+      - name: System Information
         shell: pwsh
         run: |
-          Write-Host "=== KOY ULTRA SYSTEM ==="
+          Write-Host "===== KOY ULTRA V10 ====="
 
-          Get-CimInstance Win32_Processor |
-            Format-List Name, NumberOfCores,
-                        NumberOfLogicalProcessors,
-                        MaxClockSpeed
+          Get-ComputerInfo |
+            Select-Object WindowsProductName, WindowsVersion,
+              OsArchitecture
 
-          Get-CimInstance Win32_ComputerSystem |
-            Select-Object Manufacturer, Model,
-              @{N="RAM_GB";E={
-                [math]::Round($_.TotalPhysicalMemory / 1GB, 2)
-              }}
+      - name: CPU Performance
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor
+          $cpu | Format-List Name, NumberOfCores,
+            NumberOfLogicalProcessors, MaxClockSpeed
 
-          Get-CimInstance Win32_VideoController |
-            Select-Object Name, DriverVersion
+          Get-Counter '\Processor(_Total)\% Processor Time'
+
+      - name: RAM Performance
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+
+          Write-Host "Total RAM GB:" (
+            [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
+          )
+
+          Write-Host "Free RAM GB:" (
+            [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+          )
+
+      - name: Disk Performance
+        shell: pwsh
+        run: |
+          Get-PhysicalDisk -ErrorAction SilentlyContinue |
+            Select-Object FriendlyName, MediaType,
+              HealthStatus, Size
 
           Get-PSDrive -PSProvider FileSystem |
             Select-Object Name,
-              @{N="Free_GB";E={
+              @{N="FreeGB";E={
                 [math]::Round($_.Free / 1GB, 2)
               }}
 
-      - name: Windows Performance Check
+      - name: GPU Performance
         shell: pwsh
         run: |
-          Get-Counter '\Processor(_Total)\% Processor Time'
-          Get-Counter '\Memory\Available MBytes'
+          Get-CimInstance Win32_VideoController |
+            Select-Object Name, DriverVersion,
+              VideoProcessor
 
-      - name: MT5 Demo Check
+          if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+            nvidia-smi
+          } else {
+            Write-Host "NVIDIA GPU tool unavailable"
+          }
+
+      - name: Network Monitoring
+        shell: pwsh
+        run: |
+          Get-NetAdapter |
+            Select-Object Name, Status, LinkSpeed
+
+          Get-NetIPConfiguration |
+            Select-Object InterfaceAlias, IPv4Address
+
+      - name: RDP Security
+        shell: pwsh
+        run: |
+          $base = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+          $rdp = Get-ItemProperty $base
+          $nla = Get-ItemProperty "$base\WinStations\RDP-Tcp"
+
+          Write-Host "RDP Disabled:" $rdp.fDenyTSConnections
+          Write-Host "NLA Enabled:" ($nla.UserAuthentication -eq 1)
+
+      - name: MT5 Detection
         shell: pwsh
         run: |
           $paths = @(
@@ -52,20 +97,14 @@ jobs:
             "C:\Program Files (x86)\MetaTrader 5\terminal.exe"
           )
 
-          $found = $false
-
-          foreach ($path in $paths) {
-            if (Test-Path $path) {
-              Write-Host "MT5 FOUND: $path"
-              $found = $true
+          foreach ($p in $paths) {
+            if (Test-Path $p) {
+              Write-Host "MT5 FOUND:" $p
             }
           }
 
-          if (-not $found) {
-            Write-Host "MT5 NOT INSTALLED"
-          }
-
-      - name: Completion
+      - name: Final Status
         shell: pwsh
         run: |
-          Write-Host "KOY ULTRA CHECK COMPLETE"
+          Write-Host "KOY WINDOWS ULTRA V10 COMPLETE"
+          Write-Host "GitHub Hosted Runner - Temporary"
