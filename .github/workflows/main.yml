@@ -1,4 +1,5 @@
-name: KOY RDP V4 ULTRA
+
+name: KOY RDP V4.2 - MT5 Telegram
 
 on:
   workflow_dispatch:
@@ -6,224 +7,148 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: koy-rdp-v4
-  cancel-in-progress: false
-
 jobs:
-  secure-rdp:
-    name: Configure Secure Windows RDP
-    runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 10
+  windows-2022:
+    runs-on: windows-2022
+    timeout-minutes: 30
 
     steps:
-      - name: 1. Check Administrator and Secrets
+      - name: 1. Initialize Windows
         shell: pwsh
-        env:
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-          ALLOWED_RDP_CIDR: ${{ secrets.ALLOWED_RDP_CIDR }}
         run: |
           $ErrorActionPreference = "Stop"
+          Write-Host "KOY RDP V4.2"
+          Get-ComputerInfo |
+            Select-Object WindowsProductName, WindowsVersion
 
-          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-
-          if (-not $principal.IsInRole(
-            [Security.Principal.WindowsBuiltInRole]::Administrator
-          )) {
-            throw "Runner must run with Administrator privileges."
-          }
-
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "Missing RDP_PASSWORD GitHub Secret."
-          }
-
-          if ($env:RDP_PASSWORD.Length -lt 16) {
-            throw "RDP_PASSWORD must contain at least 16 characters."
-          }
-
-          if ([string]::IsNullOrWhiteSpace($env:ALLOWED_RDP_CIDR)) {
-            throw "Missing ALLOWED_RDP_CIDR GitHub Secret."
-          }
-
-          if ($env:ALLOWED_RDP_CIDR -notmatch '^100\.64\.0\.0/10$') {
-            throw "Use the Tailscale IPv4 range 100.64.0.0/10."
-          }
-
-          Write-Host "Security checks passed."
-
-      - name: 2. Configure Secure RDP
+      - name: 2. Install MetaTrader 5
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $rdpPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
-          $tcpPath = "$rdpPath\WinStations\RDP-Tcp"
+          $installer = "$env:TEMP\mt5setup.exe"
+          $mt5Path = "C:\MT5"
 
-          # Enable Remote Desktop
-          Set-ItemProperty -Path $rdpPath `
-            -Name "fDenyTSConnections" -Value 0
+          New-Item -ItemType Directory `
+            -Path $mt5Path -Force | Out-Null
 
-          # Require Network Level Authentication
-          Set-ItemProperty -Path $tcpPath `
-            -Name "UserAuthentication" -Value 1
+          $url = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
 
-          # Require secure TLS security layer
-          Set-ItemProperty -Path $tcpPath `
-            -Name "SecurityLayer" -Value 2
+          Write-Host "Downloading official MT5 installer..."
 
-          # Set strong RDP encryption
-          Set-ItemProperty -Path $tcpPath `
-            -Name "MinEncryptionLevel" -Value 3
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile $installer
 
-          # Configure Remote Desktop service
-          Set-Service -Name TermService -StartupType Automatic
-          Start-Service -Name TermService
+          if ((Get-Item $installer).Length -lt 100KB) {
+            throw "MT5 installer download is invalid."
+          }
 
-          Write-Host "Secure RDP configuration completed."
+          $signature = Get-AuthenticodeSignature $installer
 
-      - name: 3. Create RDP User
+          if ($signature.Status -ne "Valid") {
+            throw "MT5 installer signature verification failed."
+          }
+
+          Write-Host "Installing MT5..."
+
+          $process = Start-Process `
+            -FilePath $installer `
+            -ArgumentList "/auto", "/path:`"$mt5Path`"" `
+            -Wait -PassThru
+
+          if ($process.ExitCode -ne 0) {
+            throw "MT5 installation failed: $($process.ExitCode)"
+          }
+
+          $terminal = Join-Path $mt5Path "terminal64.exe"
+
+          if (-not (Test-Path $terminal)) {
+            throw "MT5 terminal64.exe not found."
+          }
+
+          Write-Host "MT5 installation successful."
+
+      - name: 3. Install Telegram Desktop
         shell: pwsh
-        env:
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
 
-          $username = "koyrdp"
-
-          $securePassword = ConvertTo-SecureString `
-            $env:RDP_PASSWORD -AsPlainText -Force
-
-          $existingUser = Get-LocalUser -Name $username `
+          $winget = Get-Command winget.exe `
             -ErrorAction SilentlyContinue
 
-          if ($existingUser) {
-            Set-LocalUser -Name $username `
-              -Password $securePassword
-          }
-          else {
-            New-LocalUser `
-              -Name $username `
-              -Password $securePassword `
-              -Description "KOY RDP V4 User"
+          if (-not $winget) {
+            throw "WinGet is not available on this runner."
           }
 
-          # Add only to Remote Desktop Users
-          $rdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
+          Write-Host "Installing Telegram Desktop..."
 
-          $membership = Get-LocalGroupMember `
-            -Group $rdpGroup.Name `
-            -ErrorAction SilentlyContinue
+          winget install `
+            --id Telegram.TelegramDesktop `
+            --exact `
+            --silent `
+            --accept-package-agreements `
+            --accept-source-agreements `
+            --disable-interactivity
 
-          if ($membership.Name -notcontains "$env:COMPUTERNAME\$username") {
-            Add-LocalGroupMember `
-              -Group $rdpGroup.Name `
-              -Member $username
+          if ($LASTEXITCODE -ne 0) {
+            throw "Telegram installation failed."
           }
 
-          Write-Host "RDP account configured."
-          Write-Host "Username: $username"
-          Write-Host "Password: Stored securely in GitHub Secrets."
+          Write-Host "Telegram installation completed."
 
-      - name: 4. Configure Restricted Firewall
-        shell: pwsh
-        env:
-          ALLOWED_RDP_CIDR: ${{ secrets.ALLOWED_RDP_CIDR }}
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          # Remove previous custom rule
-          Get-NetFirewallRule `
-            -DisplayName "KOY-RDP-V4" `
-            -ErrorAction SilentlyContinue |
-            Remove-NetFirewallRule
-
-          # Allow RDP only from the Tailscale network
-          New-NetFirewallRule `
-            -DisplayName "KOY-RDP-V4" `
-            -Direction Inbound `
-            -Protocol TCP `
-            -LocalPort 3389 `
-            -RemoteAddress $env:ALLOWED_RDP_CIDR `
-            -Action Allow `
-            -Profile Any
-
-          Write-Host "Restricted firewall rule created."
-
-      - name: 5. Verify RDP Configuration
+      - name: 4. Configure Secure RDP Settings
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $rdpPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
-          $tcpPath = "$rdpPath\WinStations\RDP-Tcp"
+          $rdp = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+          $tcp = "$rdp\WinStations\RDP-Tcp"
 
-          $enabled = (Get-ItemProperty $rdpPath).fDenyTSConnections -eq 0
-          $nla = (Get-ItemProperty $tcpPath).UserAuthentication -eq 1
-          $tls = (Get-ItemProperty $tcpPath).SecurityLayer -eq 2
+          # Keep public RDP access disabled
+          Set-ItemProperty -Path $rdp `
+            -Name fDenyTSConnections -Value 1
 
-          if (-not $enabled -or -not $nla -or -not $tls) {
-            throw "RDP security verification failed."
-          }
+          # Keep firewall enabled
+          Set-NetFirewallProfile `
+            -Profile Domain,Private,Public `
+            -Enabled True
 
-          $service = Get-Service TermService
+          Write-Host "Public RDP access remains disabled."
 
-          if ($service.Status -ne "Running") {
-            throw "RDP service is not running."
-          }
-
-          $listener = Get-NetTCPConnection `
-            -State Listen `
-            -LocalPort 3389 `
-            -ErrorAction SilentlyContinue
-
-          if (-not $listener) {
-            throw "RDP TCP listener not detected."
-          }
-
-          Write-Host "RDP: ENABLED"
-          Write-Host "NLA: ENABLED"
-          Write-Host "TLS: ENABLED"
-          Write-Host "Firewall: RESTRICTED"
-          Write-Host "RDP verification successful."
-
-      - name: 6. Hardware Information
+      - name: 5. Hardware Report
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-
           $cpu = Get-CimInstance Win32_Processor
-          $ram = Get-CimInstance Win32_ComputerSystem
+          $sys = Get-CimInstance Win32_ComputerSystem
           $gpu = Get-CimInstance Win32_VideoController
-          $os = Get-CimInstance Win32_OperatingSystem
 
-          Write-Host "===== KOY RDP V4 HARDWARE ====="
-
-          Write-Host "OS: $($os.Caption)"
+          Write-Host "===== KOY HARDWARE ====="
           Write-Host "CPU: $($cpu.Name)"
           Write-Host "Cores: $($cpu.NumberOfCores)"
-          Write-Host "Logical Processors: $($cpu.NumberOfLogicalProcessors)"
+          Write-Host "Threads: $($cpu.NumberOfLogicalProcessors)"
 
-          $ramGB = [math]::Round($ram.TotalPhysicalMemory / 1GB, 2)
-          Write-Host "RAM: $ramGB GB"
+          $ram = [math]::Round(
+            $sys.TotalPhysicalMemory / 1GB, 2
+          )
 
-          foreach ($card in $gpu) {
-            Write-Host "GPU: $($card.Name)"
+          Write-Host "RAM: $ram GB"
+
+          foreach ($g in $gpu) {
+            Write-Host "GPU: $($g.Name)"
           }
 
-          Write-Host "================================"
-
-      - name: 7. Final Security Summary
+      - name: 6. Verify Applications
         shell: pwsh
         run: |
-          Write-Host "================================"
-          Write-Host "       KOY RDP V4 ULTRA"
-          Write-Host "================================"
-          Write-Host "Windows RDP: READY"
-          Write-Host "NLA: ENABLED"
-          Write-Host "TLS: ENABLED"
-          Write-Host "Firewall: VPN ONLY"
-          Write-Host "Account: koyrdp"
-          Write-Host "Port: 3389"
-          Write-Host "================================"
-          Write-Host "No password printed."
+          $mt5 = "C:\MT5\terminal64.exe"
+
+          if (-not (Test-Path $mt5)) {
+            throw "MT5 verification failed."
+          }
+
+          Write-Host "MT5: INSTALLED"
+          Write-Host "Telegram: Installation step completed"
+          Write-Host "Public Tunnel: DISABLED"
+          Write-Host "Public RDP: DISABLED"
+          Write-Host "KOY RDP V4.2 completed."
