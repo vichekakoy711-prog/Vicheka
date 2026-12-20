@@ -1,26 +1,19 @@
 
-name: KOY VPS V3 PRO
+name: KOY WINDOWS RDP V4 PRO
 
 on:
   workflow_dispatch:
 
-  schedule:
-    - cron: "0 */6 * * *"
-
 permissions:
   contents: read
 
-concurrency:
-  group: koy-vps-v3
-  cancel-in-progress: false
-
 jobs:
-  koy-vps:
+  windows-rdp:
     runs-on: [self-hosted, windows, x64, vps-2022]
     timeout-minutes: 15
 
     steps:
-      - name: Windows System Information
+      - name: Check Windows System
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
@@ -32,79 +25,83 @@ jobs:
             $os.TotalVisibleMemorySize / 1MB, 2
           )
 
+          $clock = [math]::Round(
+            $cpu.MaxClockSpeed / 1000, 2
+          )
+
           $disk = Get-CimInstance Win32_LogicalDisk `
             -Filter "DeviceID='C:'"
 
-          $diskFree = [math]::Round(
+          $free = [math]::Round(
             $disk.FreeSpace / 1GB, 2
           )
 
-          Write-Host "===== KOY VPS V3 PRO ====="
+          Write-Host "=== KOY WINDOWS RDP V4 ==="
           Write-Host "OS: $($os.Caption)"
-          Write-Host "RAM: $ram GB"
           Write-Host "CPU: $($cpu.Name)"
-          Write-Host "Cores: $($cpu.NumberOfCores)"
-          Write-Host "Threads: $($cpu.NumberOfLogicalProcessors)"
-          Write-Host "Disk Free: $diskFree GB"
+          Write-Host "CPU Max Clock: $clock GHz"
+          Write-Host "Logical Processors: $($cpu.NumberOfLogicalProcessors)"
+          Write-Host "RAM: $ram GB"
+          Write-Host "Disk Free: $free GB"
 
           if ($ram -lt 28) {
-            Write-Warning "RAM below 32GB target."
+            Write-Warning "RAM below 32GB target"
+          }
+
+          if ($clock -lt 5.0) {
+            Write-Warning "CPU below 5GHz target"
           }
 
           if ($cpu.NumberOfLogicalProcessors -lt 8) {
-            Write-Warning "CPU below 8 vCPU target."
+            Write-Warning "Below 8 vCPU target"
           }
 
-          if ($diskFree -lt 50) {
-            Write-Warning "Low disk space."
-          }
-
-      - name: Tailscale Health Check
+      - name: Check Tailscale
         shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
-
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
           if (!(Test-Path $ts)) {
-            throw "Tailscale not installed."
+            throw "Tailscale is not installed."
           }
 
           $status = & $ts status
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Tailscale status failed."
+            throw "Tailscale connection check failed."
           }
-
-          Write-Host $status
 
           $ip = & $ts ip -4
 
-          Write-Host "Tailscale IP: $ip"
+          Write-Host "Tailscale Status:"
+          Write-Host $status
+          Write-Host "Private IP: $ip"
 
-      - name: RDP Security Check
+      - name: Check Secure RDP
         shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
+          $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $tcp = "$path\WinStations\RDP-Tcp"
 
-          $rdp = Get-ItemProperty `
-            'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
-
-          $tcp = Get-ItemProperty `
-            'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          $rdp = Get-ItemProperty $path
+          $security = Get-ItemProperty $tcp
 
           Write-Host "RDP Enabled: $($rdp.fDenyTSConnections -eq 0)"
-          Write-Host "NLA Enabled: $($tcp.UserAuthentication -eq 1)"
+          Write-Host "NLA Enabled: $($security.UserAuthentication -eq 1)"
+
+          if ($security.UserAuthentication -ne 1) {
+            throw "NLA is disabled."
+          }
 
           $service = Get-Service TermService
 
-          Write-Host "RDP Service: $($service.Status)"
-
-          if ($tcp.UserAuthentication -ne 1) {
-            throw "NLA must be enabled."
+          if ($service.Status -ne "Running") {
+            throw "RDP service is not running."
           }
 
-      - name: MT5 Installation Check
+          Write-Host "RDP security check passed."
+
+      - name: Check MT5
         shell: powershell
         run: |
           $paths = @(
@@ -116,45 +113,47 @@ jobs:
 
           foreach ($path in $paths) {
             if (Test-Path $path) {
-              Write-Host "MT5 Installed: $path"
+              Write-Host "MT5 Found: $path"
               $found = $true
             }
           }
 
           if (!$found) {
-            Write-Host "MT5 not installed."
+            Write-Host "MT5 is not installed."
           }
 
-      - name: Process Health
+      - name: Resource Monitoring
         shell: powershell
         run: |
-          $cpu = Get-CimInstance Win32_Processor
-          $memory = Get-CimInstance Win32_OperatingSystem
+          $os = Get-CimInstance Win32_OperatingSystem
 
-          $used = $memory.TotalVisibleMemorySize -
-                  $memory.FreePhysicalMemory
+          $used = $os.TotalVisibleMemorySize -
+                  $os.FreePhysicalMemory
 
-          $usage = [math]::Round(
-            ($used / $memory.TotalVisibleMemorySize) * 100, 2
+          $ramUsage = [math]::Round(
+            ($used / $os.TotalVisibleMemorySize) * 100, 2
           )
 
-          Write-Host "RAM Usage: $usage%"
+          $cpuUsage = Get-CimInstance `
+            Win32_PerfFormattedData_PerfOS_Processor `
+            -Filter "Name='_Total'"
+
+          Write-Host "RAM Usage: $ramUsage%"
+          Write-Host "CPU Usage: $($cpuUsage.PercentProcessorTime)%"
 
           Get-Process -Name terminal64 `
             -ErrorAction SilentlyContinue |
             Select-Object ProcessName, CPU, WorkingSet64
 
-          Write-Host "Health check complete."
-
       - name: Final Report
         if: always()
         shell: powershell
         run: |
-          Write-Host "=============================="
-          Write-Host "KOY VPS V3 PRO"
-          Write-Host "SYSTEM CHECK COMPLETED"
-          Write-Host "=============================="
+          Write-Host "================================"
+          Write-Host "KOY WINDOWS RDP V4 PRO"
+          Write-Host "SYSTEM CHECK COMPLETE"
+          Write-Host "================================"
           Write-Host "Windows Server 2022"
-          Write-Host "Tailscale / RDP / MT5"
-          Write-Host "Demo monitoring only"
-          Write-Host "=============================="
+          Write-Host "Tailscale + Secure RDP"
+          Write-Host "MT5 Demo Monitoring"
+          Write-Host "================================"
