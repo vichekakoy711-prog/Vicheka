@@ -1,223 +1,167 @@
-name: KOY XFCE + Tailscale + RustDesk PRO
+
+name: KOY RDP MAX - Windows + Tailscale
 
 on:
   workflow_dispatch:
-    inputs:
-      desktop_resolution:
-        description: "Virtual desktop resolution"
-        type: choice
-        required: true
-        default: "1600x900"
-        options:
-          - "1280x720"
-          - "1600x900"
-          - "1920x1080"
 
 permissions:
   contents: read
 
-concurrency:
-  group: koy-xfce-pro-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  desktop:
-    name: Start private remote desktop
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-
-    env:
-      DEBIAN_FRONTEND: noninteractive
-      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-      RUSTDESK_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
-      TAILSCALE_HOSTNAME: koy-xfce-pro-${{ github.run_id }}
-      DESKTOP_RESOLUTION: ${{ inputs.desktop_resolution }}
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
 
     steps:
-      - name: Validate secrets and settings
-        shell: bash
+      - name: Configure RDP
+        shell: pwsh
         run: |
-          set -Eeuo pipefail
-          [[ -n "${TAILSCALE_AUTHKEY:-}" ]] || {
-            echo "::error::Missing repository secret TAILSCALE_AUTHKEY"
-            exit 1
+          $ErrorActionPreference = "Stop"
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name fDenyTSConnections -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name UserAuthentication -Value 1
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name SecurityLayer -Value 2
+
+          netsh advfirewall firewall delete rule name="KOY-RDP-Tailscale"
+
+          netsh advfirewall firewall add rule `
+            name="KOY-RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 `
+            remoteip=100.64.0.0/10
+
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+
+      - name: Create RDP User
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Missing RDP_PASSWORD secret"
           }
-          [[ -n "${RUSTDESK_PASSWORD:-}" ]] || {
-            echo "::error::Missing repository secret RUSTDESK_PASSWORD"
-            exit 1
+
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name "RDP" -Password $securePass
           }
-          if (( ${#RUSTDESK_PASSWORD} < 16 )); then
-            echo "::error::RUSTDESK_PASSWORD must be at least 16 characters."
-            exit 1
-          fi
-          case "$DESKTOP_RESOLUTION" in
-            1280x720|1600x900|1920x1080) ;;
-            *) echo "::error::Invalid desktop resolution"; exit 1 ;;
-          esac
+          else {
+            New-LocalUser -Name "RDP" `
+              -Password $securePass `
+              -AccountNeverExpires
+          }
 
-      - name: Install desktop packages
-        shell: bash
+          Add-LocalGroupMember -Group "Administrators" `
+            -Member "RDP" -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember -Group "Remote Desktop Users" `
+            -Member "RDP" -ErrorAction SilentlyContinue
+
+      - name: Install Tailscale
+        shell: pwsh
         run: |
-          set -Eeuo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            xfce4 xfce4-terminal dbus-x11 xvfb x11-xserver-utils \
-            curl wget ca-certificates
+          $ErrorActionPreference = "Stop"
 
-      - name: Install Tailscale and join private tailnet
-        shell: bash
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $file = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $url -OutFile $file
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$file`" /quiet /norestart" `
+            -Wait
+
+          Remove-Item $file -Force
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          set -Eeuo pipefail
-          curl -fsSL https://tailscale.com/install.sh | sudo sh
-          sudo tailscale up \
-            --authkey="$TAILSCALE_AUTHKEY" \
-            --hostname="$TAILSCALE_HOSTNAME" \
-            --ephemeral \
-            --accept-dns=true \
-            --accept-routes=false
+          $ErrorActionPreference = "Stop"
 
-          echo "TAILSCALE_IPV4=$(sudo tailscale ip -4 | head -n 1)" >> "$GITHUB_ENV"
-          sudo tailscale status
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "Missing TAILSCALE_AUTHKEY secret"
+          }
 
-      - name: Install RustDesk
-        shell: bash
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $ts up `
+            --authkey=$env:TS_AUTHKEY `
+            --hostname="koy-rdp-$env:GITHUB_RUN_ID"
+
+          $ip = $null
+
+          for ($i = 0; $i -lt 20; $i++) {
+            $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+
+            if ($ip) { break }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $ip) {
+            throw "Tailscale IP unavailable"
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+      - name: Verify RDP
+        shell: pwsh
         run: |
-          set -Eeuo pipefail
-          # Release version is pinned to make upgrades deliberate and repeatable.
-          RUSTDESK_VERSION="1.5.4"
-          DEB="rustdesk-${RUSTDESK_VERSION}-x86_64.deb"
-          URL="https://github.com/rustdesk/rustdesk/releases/download/${RUSTDESK_VERSION}/${DEB}"
+          $ErrorActionPreference = "Stop"
 
-          curl --retry 4 --retry-delay 3 --retry-all-errors -fL "$URL" -o /tmp/rustdesk.deb
-          sudo apt-get install -y /tmp/rustdesk.deb
-          command -v rustdesk
+          $result = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389
 
-      - name: Start virtual display and XFCE
-        shell: bash
+          if (-not $result.TcpTestSucceeded) {
+            throw "RDP port 3389 is not accessible"
+          }
+
+          Write-Host "RDP connectivity successful"
+
+      - name: Download Downloads.bat
+        shell: pwsh
         run: |
-          set -Eeuo pipefail
-          export DISPLAY=:99
-          export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
-          mkdir -p "$XDG_RUNTIME_DIR"
-          chmod 700 "$XDG_RUNTIME_DIR"
+          $folder = "$env:USERPROFILE\Downloads"
+          New-Item -ItemType Directory -Force -Path $folder |
+            Out-Null
 
-          Xvfb :99 -screen 0 "${DESKTOP_RESOLUTION}x24" -ac +extension RANDR \
-            >/tmp/xvfb.log 2>&1 &
-          echo $! >/tmp/xvfb.pid
+          $url = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+          $file = "$folder\Downloads.bat"
 
-          for attempt in {1..20}; do
-            if xdpyinfo -display :99 >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          xdpyinfo -display :99 >/dev/null
+          Invoke-WebRequest -Uri $url -OutFile $file
 
-          dbus-run-session -- startxfce4 >/tmp/xfce.log 2>&1 &
-          echo $! >/tmp/xfce.pid
-          sleep 10
+          Write-Host "Downloaded Downloads.bat"
+          Write-Host "Review the script before executing it."
 
-          if ! pgrep -x xfce4-session >/dev/null || ! pgrep -x xfwm4 >/dev/null; then
-            echo "::error::XFCE did not start. Recent log:"
-            tail -n 80 /tmp/xfce.log || true
-            exit 1
-          fi
-
-      - name: Configure and start RustDesk
-        shell: bash
+      - name: RDP Connection Information
+        shell: pwsh
         run: |
-          set -Eeuo pipefail
-          export DISPLAY=:99
-          export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+          Write-Host "================================"
+          Write-Host "KOY RDP MAX"
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: GitHub RDP_PASSWORD secret"
+          Write-Host "================================"
 
-          # Password is sourced only from the encrypted GitHub repository secret.
-          rustdesk --password "$RUSTDESK_PASSWORD"
-          nohup rustdesk >/tmp/rustdesk.log 2>&1 &
-          echo $! >/tmp/rustdesk.pid
-
-          RUSTDESK_ID=""
-          for attempt in {1..30}; do
-            RUSTDESK_ID="$(rustdesk --get-id 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
-            if [[ -n "$RUSTDESK_ID" ]]; then
-              break
-            fi
-            sleep 2
-          done
-
-          if [[ -z "$RUSTDESK_ID" ]]; then
-            echo "::error::RustDesk ID was not available."
-            tail -n 100 /tmp/rustdesk.log || true
-            exit 1
-          fi
-
-          echo "RUSTDESK_ID=$RUSTDESK_ID" >> "$GITHUB_ENV"
-
-      - name: Verify desktop services
-        shell: bash
+      - name: Keep Runner Alive
+        shell: pwsh
         run: |
-          set -Eeuo pipefail
-          sudo tailscale status
-          xdpyinfo -display :99 >/dev/null
-          pgrep -x xfce4-session
-          pgrep -x xfwm4
-          pgrep -x rustdesk
-          echo "Desktop and remote-access processes are running."
-
-      - name: Connection information
-        if: success()
-        shell: bash
-        run: |
-          {
-            echo "## KOY XFCE + Tailscale + RustDesk PRO"
-            echo ""
-            echo "- Status: started"
-            echo "- Desktop: XFCE on Xvfb"
-            echo "- Resolution: ${DESKTOP_RESOLUTION}"
-            echo "- Tailscale hostname: ${TAILSCALE_HOSTNAME}"
-            echo "- Tailscale IPv4: ${TAILSCALE_IPV4}"
-            echo "- RustDesk ID: ${RUSTDESK_ID}"
-            echo "- RustDesk password: stored in GitHub Secret; not printed"
-            echo ""
-            echo "Connect your Android device to the same Tailscale network first."
-            echo "Then open RustDesk and use the displayed RustDesk ID and your secret password."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          echo "Tailscale IPv4: ${TAILSCALE_IPV4}"
-          echo "RustDesk ID: ${RUSTDESK_ID}"
-          echo "Password is not displayed."
-
-      - name: Keep session alive and monitor
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          echo "Session remains active until timeout or manual cancellation."
-          while true; do
-            sleep 60
-
-            if ! xdpyinfo -display :99 >/dev/null 2>&1; then
-              echo "::error::Virtual display stopped."
-              exit 1
-            fi
-            if ! pgrep -x rustdesk >/dev/null; then
-              echo "::error::RustDesk stopped."
-              tail -n 100 /tmp/rustdesk.log || true
-              exit 1
-            fi
-            if ! sudo tailscale status >/dev/null 2>&1; then
-              echo "::warning::Tailscale status check failed; retrying next cycle."
-            fi
-          done
-
-      - name: Cleanup background services
-        if: always()
-        shell: bash
-        run: |
-          set +e
-          if command -v tailscale >/dev/null 2>&1; then
-            sudo tailscale down
-          fi
-          for pidfile in /tmp/rustdesk.pid /tmp/xfce.pid /tmp/xvfb.pid; do
-            if [[ -f "$pidfile" ]]; then
-              kill "$(cat "$pidfile")" 2>/dev/null || true
-            fi
-          done
+          while ($true) {
+            Write-Host "[$(Get-Date)] KOY RDP ACTIVE"
+            Start-Sleep -Seconds 60
+          }
