@@ -1,5 +1,5 @@
 
-name: KOY WINDOWS RDP + TAILSCALE ULTRA V3.0
+name: KOY WINDOWS RDP + TAILSCALE PRO V2.0
 
 on:
   workflow_dispatch:
@@ -8,143 +8,151 @@ permissions:
   contents: read
 
 jobs:
-  setup-rdp:
-    name: KOY PC RDP PRO
-    runs-on: [self-hosted, Windows, X64]
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 350
 
     steps:
-      - name: 1. Check Windows Administrator
-        shell: powershell
+      - name: Configure RDP Security
+        shell: pwsh
         run: |
-          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name fDenyTSConnections -Value 0
 
-          if (-not $principal.IsInRole(
-            [Security.Principal.WindowsBuiltInRole]::Administrator
-          )) {
-            throw "Run GitHub Runner as Administrator."
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name UserAuthentication -Value 1
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name SecurityLayer -Value 2
+
+          Get-NetFirewallRule -DisplayName "KOY-RDP-Tailscale" `
+            -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName "KOY-RDP-Tailscale" `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress 100.64.0.0/10 `
+            -Action Allow `
+            -Profile Any
+
+      - name: Create Secure RDP User
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Missing RDP_PASSWORD GitHub Secret"
           }
 
-          Write-Host "Administrator permission verified."
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
 
-      - name: 2. Check Tailscale
-        shell: powershell
+          if (-not (Get-LocalUser -Name "RDP" `
+            -ErrorAction SilentlyContinue)) {
+
+            New-LocalUser `
+              -Name "RDP" `
+              -Password $securePass `
+              -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "RDP" `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "RDP user configured."
+
+      - name: Install Tailscale
+        shell: pwsh
         run: |
+          $installer = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest `
+            -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" `
+            -OutFile $installer
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /quiet /norestart" `
+            -Wait
+
+          Remove-Item $installer -Force
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw "Missing TAILSCALE_AUTHKEY GitHub Secret"
+          }
+
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
-          if (-not (Test-Path $ts)) {
-            throw "Tailscale is not installed. Install it first."
+          & $ts up `
+            --authkey="$env:TAILSCALE_AUTHKEY" `
+            --hostname="koy-rdp-$env:GITHUB_RUN_ID" `
+            --accept-dns=false
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed"
           }
 
-          $status = & $ts status --json | ConvertFrom-Json
+          $ip = $null
 
-          if ($status.BackendState -ne "Running") {
-            throw "Tailscale is not connected. Sign in to Tailscale first."
+          for ($i = 0; $i -lt 20; $i++) {
+            $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+
+            if ($ip) { break }
+
+            Start-Sleep -Seconds 5
           }
-
-          $ip = & $ts ip -4
 
           if (-not $ip) {
-            throw "Tailscale IP not found."
+            throw "Tailscale IP unavailable"
           }
 
           "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
 
-          Write-Host "Tailscale connection verified."
-
-      - name: 3. Configure Windows RDP
-        shell: powershell
+      - name: Verify RDP Service
+        shell: pwsh
         run: |
-          Set-ItemProperty `
-            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
-            -Name "fDenyTSConnections" `
-            -Value 0
+          Set-Service -Name TermService -StartupType Automatic
 
-          Set-ItemProperty `
-            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
-            -Name "UserAuthentication" `
-            -Value 1
+          Start-Service -Name TermService
 
-          Set-ItemProperty `
-            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
-            -Name "SecurityLayer" `
-            -Value 2
-
-          Set-Service TermService -StartupType Automatic
-          Start-Service TermService
-
-          Write-Host "RDP configured with NLA."
-
-      - name: 4. Configure Tailscale Firewall
-        shell: powershell
-        run: |
-          Get-NetFirewallRule `
-            -DisplayName "KOY-TAILSCALE-RDP-V3" `
-            -ErrorAction SilentlyContinue |
-            Remove-NetFirewallRule
-
-          New-NetFirewallRule `
-            -DisplayName "KOY-TAILSCALE-RDP-V3" `
-            -Direction Inbound `
-            -Action Allow `
-            -Protocol TCP `
-            -LocalPort 3389 `
-            -RemoteAddress "100.64.0.0/10" `
-            -Profile Any
-
-          Write-Host "Tailscale RDP firewall rule created."
-
-      - name: 5. Verify RDP Account
-        shell: powershell
-        run: |
-          $users = Get-LocalGroupMember `
-            -Group "Remote Desktop Users" `
-            -ErrorAction SilentlyContinue
-
-          Write-Host "Remote Desktop Users:"
-          $users | ForEach-Object {
-            Write-Host $_.Name
-          }
-
-          Write-Host "Use an existing Windows account with a password."
-
-      - name: 6. Test RDP Service
-        shell: powershell
-        run: |
           $service = Get-Service TermService
 
           if ($service.Status -ne "Running") {
-            throw "Remote Desktop service is not running."
+            throw "RDP service is not running"
           }
 
-          $listener = Get-NetTCPConnection `
-            -LocalPort 3389 `
-            -State Listen `
-            -ErrorAction SilentlyContinue
+          Write-Host "RDP service is running."
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
 
-          if (-not $listener) {
-            throw "RDP port 3389 is not listening."
-          }
-
-          Write-Host "RDP service: RUNNING"
-          Write-Host "RDP listener: ACTIVE"
-
-      - name: 7. Connection Information
-        shell: powershell
+      - name: Display Connection Information
+        shell: pwsh
         run: |
           @"
-          # KOY RDP ULTRA V3.0
+          # KOY RDP PRO
 
-          PC: $env:COMPUTERNAME
-          Tailscale IP: $env:TAILSCALE_IP
-          RDP Port: 3389
-          Protocol: TCP
-          Security: NLA
-          Network: Tailscale VPN
+          Status: Running
+          Address: $env:TAILSCALE_IP
+          Port: 3389
+          Username: RDP
+          Network: Tailscale
+          Security: NLA Enabled
+          "@ | Out-File $env:GITHUB_STEP_SUMMARY -Append
 
-          Status: CONFIGURED
-          "@ | Out-File `
-            -FilePath $env:GITHUB_STEP_SUMMARY `
-            -Append
-
-          Write-Host "KOY RDP ULTRA V3.0 configured successfully."
+      - name: Keep Session Alive
+        shell: pwsh
+        run: |
+          while ($true) {
+            Write-Host "[$(Get-Date)] KOY RDP PRO Active"
+            Start-Sleep -Seconds 300
+          }
