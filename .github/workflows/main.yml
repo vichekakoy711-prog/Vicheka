@@ -6,7 +6,7 @@ on:
 jobs:
   secure-rdp:
     runs-on: windows-2022
-    timeout-minutes: 10,080
+    timeout-minutes: 360
 
     steps:
       - name: Configure Core RDP Settings
