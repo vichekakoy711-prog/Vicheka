@@ -1,0 +1,108 @@
+
+name: KOY AUTO RDP SESSION V1.00
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: koy-auto-rdp
+  cancel-in-progress: false
+
+jobs:
+  rdp-monitor:
+    name: Windows RDP Monitor
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 360
+
+    steps:
+      - name: Windows System Check
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+
+          Write-Host "OS: $($os.Caption)"
+          Write-Host "Version: $($os.Version)"
+
+          if ($os.Caption -notmatch "Windows 11|Windows Server") {
+            throw "Unsupported Windows version"
+          }
+
+      - name: Verify RDP Service
+        shell: pwsh
+        run: |
+          $service = Get-Service TermService
+
+          Write-Host "RDP: $($service.Status)"
+
+          if ($service.Status -ne "Running") {
+            throw "RDP service is not running"
+          }
+
+      - name: Verify Tailscale
+        shell: pwsh
+        run: |
+          $ts = Get-Command tailscale.exe `
+            -ErrorAction SilentlyContinue
+
+          if (-not $ts) {
+            throw "Tailscale is not installed"
+          }
+
+          tailscale status
+          tailscale ip -4
+
+      - name: Verify RDP Port
+        shell: pwsh
+        run: |
+          $result = Test-NetConnection `
+            -ComputerName 127.0.0.1 `
+            -Port 3389
+
+          if (-not $result.TcpTestSucceeded) {
+            throw "RDP port unavailable"
+          }
+
+          Write-Host "RDP port OK"
+
+      - name: Six Hour Monitoring
+        shell: pwsh
+        run: |
+          $start = Get-Date
+          $end = $start.AddHours(6)
+
+          Write-Host "Monitoring started: $start"
+          Write-Host "Monitoring ends: $end"
+
+          while ((Get-Date) -lt $end) {
+
+            Write-Host "------------------------"
+            Write-Host "Time: $(Get-Date)"
+
+            $rdp = Get-Service TermService
+            $ts = Get-Service Tailscale
+
+            Write-Host "RDP: $($rdp.Status)"
+            Write-Host "Tailscale: $($ts.Status)"
+
+            if ($rdp.Status -ne "Running") {
+              Write-Warning "RDP service needs attention"
+            }
+
+            if ($ts.Status -ne "Running") {
+              Write-Warning "Tailscale service needs attention"
+            }
+
+            Start-Sleep -Seconds 300
+          }
+
+          Write-Host "Six hour monitoring completed"
+
+      - name: Final Status
+        if: always()
+        shell: pwsh
+        run: |
+          Write-Host "KOY AUTO RDP SESSION"
+          Write-Host "Workflow finished"
