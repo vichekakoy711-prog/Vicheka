@@ -1,216 +1,125 @@
-name: RDP
 
+name: KOY WINDOWS VPS BOT V2.00
 
 on:
-
   workflow_dispatch:
 
+permissions:
+  contents: read
 
 jobs:
-
-  secure-rdp:
-
+  windows-vps:
     runs-on: windows-latest
-
-    timeout-minutes: unlimited 
-
+    timeout-minutes: 30
 
     steps:
-
-      - name: Configure Core RDP Settings
-
+      - name: Initialize KOY VPS
+        shell: powershell
         run: |
+          $ErrorActionPreference = "Stop"
 
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
+          Write-Host "=============================="
+          Write-Host " KOY WINDOWS VPS BOT V2.00"
+          Write-Host "=============================="
 
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object Caption, OSArchitecture
 
-                             -Name "fDenyTSConnections" -Value 0 -Force
+          Write-Host "Runner: $env:RUNNER_NAME"
+          Write-Host "OS: $env:RUNNER_OS"
 
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-
-                             -Name "UserAuthentication" -Value 0 -Force
-
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-
-                             -Name "SecurityLayer" -Value 0 -Force
-
-
-          # Remove any existing rule with the same name to avoid duplication
-
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-
-         
-
-          # For testing, allow any incoming connection on port 3389
-
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-
-            dir=in action=allow protocol=TCP localport=3389
-
-
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
-
-          Restart-Service -Name TermService -Force
-
-
-      - name: Create RDP User with Secure Password
-
+      - name: Check CPU
+        shell: powershell
         run: |
+          Get-CimInstance Win32_Processor |
+            Select-Object Name, NumberOfCores,
+              NumberOfLogicalProcessors
 
-          Add-Type -AssemblyName System.Security
+      - name: Check RAM
+        shell: powershell
+        run: |
+          $ram = Get-CimInstance Win32_ComputerSystem
+          [math]::Round(
+            $ram.TotalPhysicalMemory / 1GB, 2
+          )
+          Write-Host "RAM check completed"
 
-          $charSet = @{
+      - name: Check Disk
+        shell: powershell
+        run: |
+          Get-PSDrive C |
+            Select-Object Name, Used, Free
 
-              Upper   = [char[]](65..90)      # A-Z
+      - name: Check Python
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          python --version
+          python -m pip --version
 
-              Lower   = [char[]](97..122)     # a-z
+      - name: Install Python Packages
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
 
-              Number  = [char[]](48..57)      # 0-9
+          python -m pip install --upgrade pip
 
-              Special = ([char[]](33..47) + [char[]](58..64) +
+          python -m pip install `
+            numpy pandas requests
 
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
-
-          }
-
-          $rawPassword = @()
-
-          $rawPassword += $charSet.Upper | Get-Random -Count 4
-
-          $rawPassword += $charSet.Lower | Get-Random -Count 4
-
-          $rawPassword += $charSet.Number | Get-Random -Count 4
-
-          $rawPassword += $charSet.Special | Get-Random -Count 4
-
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
-
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
-
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-
-         
-
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-
-         
-
-          if (-not (Get-LocalUser -Name "RDP")) {
-
-              Write-Error "User creation failed"
-
-              exit 1
-
-          }
-
+          Write-Host "Python packages READY"
 
       - name: Install Tailscale
-
+        shell: powershell
         run: |
+          $ErrorActionPreference = "Stop"
 
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $installer = "$env:TEMP\tailscale.msi"
 
-          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $url `
+            -OutFile $installer
 
-         
+          $p = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /qn /norestart" `
+            -Wait -PassThru
 
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Remove-Item $installer -Force
 
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-
-          Remove-Item $installerPath -Force
-
-
-      - name: Establish Tailscale Connection
-
-        run: |
-
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-
-         
-
-          # Wait for Tailscale to assign an IP
-
-          $tsIP = $null
-
-          $retries = 0
-
-          while (-not $tsIP -and $retries -lt 10) {
-
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-
-              Start-Sleep -Seconds 5
-
-              $retries++
-
+          if ($p.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed"
           }
 
-         
+          Write-Host "Tailscale installation completed"
 
-          if (-not $tsIP) {
-
-              Write-Error "Tailscale IP not assigned. Exiting."
-
-              exit 1
-
-          }
-
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-
-     
-
-      - name: Verify RDP Accessibility
-
+      - name: Verify Tailscale Status
+        shell: powershell
         run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-
-         
-
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-
-          if (-not $testResult.TcpTestSucceeded) {
-
-              Write-Error "TCP connection to RDP port 3389 failed"
-
-              exit 1
-
+          if (!(Test-Path $ts)) {
+            throw "Tailscale executable missing"
           }
 
-          Write-Host "TCP connectivity successful!"
+          & $ts version
 
+          Write-Host "Tailscale installed."
+          Write-Host "Private network connection"
+          Write-Host "requires authorized configuration."
 
-      - name: Maintain Connection
-
+      - name: Final Status
+        shell: powershell
         run: |
-
-          Write-Host "`n=== RDP ACCESS ==="
-
-          Write-Host "Address: $env:TAILSCALE_IP"
-
-          Write-Host "Username: RDP"
-
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-
-          Write-Host "==================`n"
-
-         
-
-          # Keep runner active indefinitely (or until manually cancelled)
-
-          while ($true) {
-
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-
-              Start-Sleep -Seconds unlimited 
-
-          }
+          Write-Host "================================"
+          Write-Host " KOY VPS V2.00 COMPLETED"
+          Write-Host "================================"
+          Write-Host "Windows: READY"
+          Write-Host "CPU: CHECKED"
+          Write-Host "RAM: CHECKED"
+          Write-Host "Disk: CHECKED"
+          Write-Host "Python: READY"
+          Write-Host "Packages: READY"
+          Write-Host "Tailscale: INSTALLED"
+          Write-Host "RDP: NOT EXPOSED"
+          Write-Host "Status: SUCCESS"
+          Write-Host "================================"
