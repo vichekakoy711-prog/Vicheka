@@ -6,7 +6,8 @@ on:
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    
+    timeout-minutes:
+
     steps:
       - name: Configure Core RDP Settings
         run: |
